@@ -4,7 +4,8 @@ import '@fontsource/fredoka/700.css';
 import './ui.css';
 import * as THREE from 'three';
 import { CFG, PAL } from './config.js';
-import { drawOutcome, RTP } from './outcome.js';
+import { outcomeFor } from './outcome.js';
+import { Platform, describeError } from './platform.js';
 import { planRound, evalPath } from './planner.js';
 import { World } from './world/world.js';
 import { splatOn } from './world/decal.js';
@@ -15,8 +16,12 @@ import { Sfx } from './audio.js';
 const $ = (s) => document.querySelector(s);
 const ui = $('#ui'), canvas = $('#c');
 const H = CFG.SECTION_H, Z0 = CFG.Z0;
-const BETS = [1, 2, 5, 10, 25, 50, 100];
-const money = (v) => '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Single Shot preset (payout ladder) to play. null = the engine's default; see README.
+const PRESET = null;
+// Balance, stakes and every round's result come from the Rollerz platform. All amounts are in the
+// session currency's minor units and are only ever formatted, never computed, on this side.
+const platform = new Platform();
+const money = (v) => platform.format(v || 0);
 const touch = matchMedia('(pointer: coarse)').matches;
 const params = new URLSearchParams(location.search);
 
@@ -51,27 +56,40 @@ const doll = new Ragdoll(scene);
 
 // ------------------------------------------------------------------ game state
 const G = {
-  state: 'menu', balance: +(localStorage.getItem('alwd.balance') ?? 1000), betIdx: +(localStorage.getItem('alwd.bet') ?? 0),
+  state: 'boot', betIdx: 0, round: null, settling: false,
   world: null, plan: null, biome: 'cliff', decorSeed: 1, t: 0, evIdx: 0, hint: 0, cur: 0, units: 0, shown: 0, combo: 0,
   timer: 0, acc: 0, shake: 0, lock: 0, clock: 0, pos: { x: 0, y: CFG.START_Y, vx: 0, vy: 0 },
 };
-if (!(G.balance >= 0)) G.balance = 1000;
-G.betIdx = Math.max(0, Math.min(BETS.length - 1, G.betIdx | 0));
-const bet = () => BETS[G.betIdx];
-const save = () => { localStorage.setItem('alwd.balance', G.balance.toFixed(2)); localStorage.setItem('alwd.bet', G.betIdx); };
+const bet = () => platform.amounts[G.betIdx] ?? 0;
+const stakeOf = () => (G.round ? G.round.stake : bet()) || 1;
+const save = () => { try { localStorage.setItem('alwd.stake', String(bet())); } catch { /* private mode */ } };
 const cam = { pos: new THREE.Vector3(), look: new THREE.Vector3(), tp: new THREE.Vector3(), tl: new THREE.Vector3(), snap: true };
 
-function setState(s) { G.state = s; ui.className = 's-' + (s === 'crouch' || s === 'settle' ? 'play' : s); }
+function setState(s) { G.state = s; ui.className = 's-' + (s === 'crouch' || s === 'settle' || s === 'wait' ? 'play' : s); }
+// A blocking message: the session is over, the connection is in an unknown state, or we never got in.
+function gate(info) {
+  const g = $('#gate'), btn = g.querySelector('button');
+  g.querySelector('p').textContent = info.message;
+  const act = info.kind === 'connect' ? ['Try again', () => { g.classList.remove('on'); boot(); }]
+    : info.kind === 'session' && info.lobbyUrl ? ['Back to lobby', () => platform.exit(info)]
+    : info.kind === 'fatal' || info.kind === 'closed' ? null
+    : ['Reload', () => location.reload()];
+  btn.hidden = !act;
+  if (act) { btn.textContent = act[0]; btn.onclick = act[1]; }
+  g.classList.add('on');
+  platform.log('error', 'game_blocked', { kind: info.kind, code: info.code || '' });
+}
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 2200); }
 function refreshHud() {
-  $('#bal b').textContent = money(G.balance);
+  const a = platform.amounts;
+  $('#bal b').textContent = money(platform.balance);
   $('#bet b').textContent = money(bet());
   $('#betDown').disabled = G.betIdx === 0;
-  $('#betUp').disabled = G.betIdx === BETS.length - 1 || BETS[G.betIdx + 1] > G.balance;
+  $('#betUp').disabled = G.betIdx >= a.length - 1 || a[G.betIdx + 1] > platform.balance;
 }
 function setWin(units, bump) {
   const el = $('#win');
-  el.querySelector('b').textContent = money((units * bet()) / 100);
+  el.querySelector('b').textContent = money(units);
   if (bump) { el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump'); }
 }
 function banner(text, sub) {
@@ -88,41 +106,93 @@ function newMenu() {
   G.biome = params.get('biome') || (Math.random() < 0.5 ? 'cliff' : 'building');
   G.decorSeed = (Math.random() * 1e9) | 0;
   G.world = new World(scene, { plan: null, biome: G.biome, decorSeed: G.decorSeed, fx, sfx });
-  G.plan = null; G.cur = 0; G.t = 0; G.units = 0;
+  G.plan = null; G.round = null; G.cur = 0; G.t = 0; G.units = 0;
   G.pos = { x: 0, y: CFG.START_Y, vx: 0, vy: 0 };
   doll.face('calm'); doll.heal();
-  if (G.balance < BETS[0]) { G.balance = 1000; toast('Out of credits - here are 1,000 more'); }
-  while (G.betIdx > 0 && bet() > G.balance) G.betIdx--;
-  save(); refreshHud(); setWin(0);
-  $('#prompt').textContent = `${touch ? 'Tap' : 'Click'} anywhere to place bet and play`;
+  while (G.betIdx > 0 && bet() > platform.balance) G.betIdx--;
+  refreshHud(); setWin(0);
+  $('#prompt').textContent = !platform.ready ? 'Connecting\u2026' : `${touch ? 'Tap' : 'Click'} anywhere to place bet and play`;
   cam.snap = true;
-  setState('menu');
+  setState(platform.ready ? 'menu' : 'boot');
 }
 
-function startRound() {
-  if (bet() > G.balance) { toast('Not enough credits for that bet'); return; }
-  sfx.unlock();
-  G.balance -= bet();
-  // The result is fixed here, before anything moves. Everything after this is choreography.
-  let outcome = drawOutcome();
-  if (import.meta.env.DEV && params.has('sections')) outcome = { sections: +params.get('sections'), units: +(params.get('units') ?? 100), seed: +(params.get('seed') ?? outcome.seed) };
+// Open the platform session. Until this resolves there is no balance, no stakes and no play.
+async function boot() {
+  try {
+    await platform.connect({
+      preset: (import.meta.env.DEV && params.get('preset')) || PRESET,
+      onMute: (m) => { sfx.setMuted(m); $('#mute').innerHTML = muteIcon(sfx.muted); },
+      onClose: () => { sfx.setMuted(true); gate({ kind: 'closed', message: 'The game has been closed.' }); },
+    });
+  } catch (err) {
+    console.error(err);
+    const info = describeError(err);
+    gate(info.kind === 'retry' ? { ...info, kind: window.RollerzSDK ? 'connect' : 'reload' } : info);
+    return;
+  }
+  let saved = NaN;
+  try { saved = +localStorage.getItem('alwd.stake'); } catch { /* private mode */ }
+  const i = platform.amounts.indexOf(saved);
+  G.betIdx = Math.max(0, i >= 0 ? i : platform.amounts.indexOf(platform.defaultAmount));
+  $('.demo').hidden = !platform.demo;
+  if (G.state === 'boot') newMenu();
+  if (platform.recovered != null) toast(`Previous round settled: ${money(platform.recovered)}`);
+}
+
+// A plan worth exactly the round's win. The amount is not ours to change, so if one layout can't be
+// built we try other seeds, then shallower falls; null means "skip the show, pay the round".
+function buildPlan(round) {
+  const o = outcomeFor(round);
+  for (let n = o.sections; n >= 1; n--) {
+    for (let a = 0; a < 6; a++) {
+      try { return planRound({ units: o.units, sections: n, seed: (o.seed + a * 7919) >>> 0, startBiome: G.biome }); } catch { /* next */ }
+    }
+  }
+  return null;
+}
+function playFailed(err) {
+  console.error(err);
+  const info = describeError(err);
+  G.round = null;
+  newMenu();
+  if (info.kind === 'retry') toast(info.code === 'ROUND_OPEN' ? 'Finishing your last round - try again in a moment' : info.message);
+  else gate(info);
+}
+
+async function startRound() {
+  if (!platform.ready || platform.busy) return;
+  const stake = bet();
+  if (!stake || stake > platform.balance) { toast('Not enough balance for that amount'); return; }
+  sfx.unlock(); sfx.tick();
+  G.timer = 0;
+  setState('wait'); // he braces on the edge while the platform decides the round
+  let round;
+  try {
+    // The stake is taken and the result fixed here, on the server, before anything moves.
+    // Everything after this is choreography that adds up to round.win.
+    round = await platform.play(stake, { cheat: params.get('cheat') || undefined });
+  } catch (err) { playFailed(err); return; }
+  G.round = round;
+  refreshHud();
   const t0 = performance.now();
-  G.plan = planRound({ ...outcome, startBiome: G.biome });
+  G.plan = buildPlan(round);
+  G.t = 0; G.evIdx = 0; G.hint = 0; G.cur = 0; G.units = 0; G.combo = 0; G.timer = 0; G.acc = 0;
+  platform.show(0);
+  if (!G.plan) { platform.log('error', 'plan_failed', { win: round.win, stake: round.stake }); G.units = round.win; platform.show(round.win); showResult(); return; }
   G.world.dispose();
   G.world = new World(scene, { plan: G.plan, biome: G.biome, decorSeed: G.decorSeed, fx, sfx });
-  if (import.meta.env.DEV) console.info(`round built in ${(performance.now() - t0).toFixed(0)}ms`, outcome);
-  G.t = 0; G.evIdx = 0; G.hint = 0; G.cur = 0; G.units = 0; G.combo = 0; G.timer = 0; G.acc = 0;
-  save(); refreshHud(); setWin(0); depthDots(0, 0);
+  if (import.meta.env.DEV) console.info(`round built in ${(performance.now() - t0).toFixed(0)}ms`, round, G.plan.N);
+  save(); setWin(0); depthDots(0, 0);
   setState('crouch');
-  sfx.tick();
 }
 
 function scorePop(ev, big) {
   if (!ev.value) return;
   G.units += ev.value;
   setWin(G.units, true);
-  const amt = (ev.value * bet()) / 100, ratio = ev.value / 100;
-  fx.popup(ev.x, ev.y + 0.6, Z0 + 0.5, '+' + money(amt), big || ratio >= 0.5 ? 'l' : ratio >= 0.1 ? 'm' : '');
+  platform.show(G.units); // Ragency: what the screen now says the round is worth
+  const ratio = ev.value / stakeOf();
+  fx.popup(ev.x, ev.y + 0.6, Z0 + 0.5, '+' + money(ev.value), big || ratio >= 0.5 ? 'l' : ratio >= 0.1 ? 'm' : '');
   sfx.coin(G.combo++);
 }
 function onEvent(ev) {
@@ -177,13 +247,27 @@ function onEvent(ev) {
   }
 }
 
+// Report what was shown and collect: this is what pays the win and closes the round on the server.
+function settleRound() {
+  if (G.settling || !platform.round) return;
+  G.settling = true;
+  platform.settle().then(() => { G.settling = false; refreshHud(); }, (err) => {
+    G.settling = false;
+    console.error(err);
+    const info = describeError(err);
+    if (info.kind === 'retry') toast(`Could not reach the server - ${touch ? 'tap' : 'click'} to try again`);
+    else gate(info);
+  });
+}
+
 function showResult() {
-  const plan = G.plan, win = (plan.units * bet()) / 100, mult = plan.units / 100;
-  G.balance += win; save(); refreshHud();
+  const round = G.round, win = round.win, mult = win / round.stake, N = G.plan ? G.plan.N : 0;
+  if (G.units !== win) platform.log('error', 'shown_win_mismatch', { shown: G.units, win });
+  settleRound();
   const r = $('#result'), level = mult === 0 ? 0 : mult >= 5 ? 2 : 1;
   r.className = mult === 0 ? 'zero' : mult >= 5 ? 'big' : '';
   r.querySelector('h2').textContent = mult === 0 ? 'SPLAT!' : mult >= 20 ? 'MEGA WIN!' : mult >= 5 ? 'BIG WIN!' : mult >= 1 ? 'NICE FALL!' : 'YOU WON';
-  r.querySelector('.mult').textContent = `${mult.toFixed(2)}x  ·  ${plan.N} level${plan.N > 1 ? 's' : ''}`;
+  r.querySelector('.mult').textContent = `${mult.toFixed(2)}x` + (N ? `  ·  ${N} level${N > 1 ? 's' : ''}` : '');
   r.querySelector('p').textContent = `${touch ? 'Tap' : 'Click'} to continue`;
   const amt = r.querySelector('.amt'), t0 = performance.now(), dur = level === 2 ? 1400 : 650;
   const tick = () => { const u = Math.min(1, (performance.now() - t0) / dur); amt.textContent = money(win * (1 - (1 - u) ** 3)); if (u < 1 && G.state === 'result') requestAnimationFrame(tick); else amt.textContent = money(win); };
@@ -195,8 +279,11 @@ function showResult() {
 }
 
 function action() {
+  if ($('#gate').classList.contains('on')) return;
   if (G.state === 'menu') startRound();
   else if (G.state === 'result' && G.lock <= 0) {
+    // No new round until this one is collected.
+    if (platform.round) { if (G.settling) toast('Finishing the round\u2026'); else settleRound(); return; }
     G.lock = 9; sfx.tick();
     $('#fade').classList.add('on');
     setTimeout(() => { newMenu(); requestAnimationFrame(() => $('#fade').classList.remove('on')); }, 230);
@@ -206,7 +293,7 @@ function action() {
 // ------------------------------------------------------------------ input
 ui.addEventListener('pointerdown', (e) => { if (!e.target.closest('button')) action(); });
 addEventListener('keydown', (e) => { if ((e.code === 'Space' || e.code === 'Enter') && !e.repeat && !e.target.closest?.('button')) { e.preventDefault(); action(); } });
-const stepBet = (d) => { const n = G.betIdx + d; if (n < 0 || n >= BETS.length || BETS[n] > G.balance) return; G.betIdx = n; sfx.unlock(); sfx.tick(); save(); refreshHud(); };
+const stepBet = (d) => { const n = G.betIdx + d, a = platform.amounts; if (G.state !== 'menu' || n < 0 || n >= a.length || a[n] > platform.balance) return; G.betIdx = n; sfx.unlock(); sfx.tick(); save(); refreshHud(); };
 $('#betDown').addEventListener('click', () => stepBet(-1));
 $('#betUp').addEventListener('click', () => stepBet(1));
 $('#mute').addEventListener('click', () => { sfx.unlock(); sfx.setMuted(!sfx.muted); $('#mute').innerHTML = muteIcon(sfx.muted); });
@@ -220,7 +307,7 @@ function fitDistance() {
 }
 function updateCamera(dt) {
   const d = fitDistance(), p = G.pos;
-  if (G.state === 'menu' || G.state === 'crouch') {
+  if (!G.plan || G.state === 'crouch') {
     const tanH = Math.tan((camera.fov * Math.PI) / 360), dm = Math.max(11.5, 2.6 / (tanH * camera.aspect));
     cam.tl.set(0, 1.5 + dm * 0.05, 1.0);
     cam.tp.set(0.26 * dm + Math.sin(G.clock * 0.25) * 0.5, 2.0 + dm * 0.13, 1.0 + dm);
@@ -264,12 +351,15 @@ function frame(now) {
   G.clock += dt;
   if (G.lock > 0 && G.lock < 5) G.lock -= dt;
 
-  if (G.state === 'menu') {
+  if (G.state === 'menu' || G.state === 'boot') {
     doll.setPose(0, 0, Z0, G.clock, 0);
+  } else if (G.state === 'wait') {
+    G.timer += dt;
+    doll.setPose(0, 0, Z0, G.clock, 0.55 * Math.sin(Math.min(1, G.timer / 0.25) * Math.PI * 0.5));
   } else if (G.state === 'crouch') {
     G.timer += dt;
     const u = Math.min(1, G.timer / 0.3);
-    doll.setPose(0, 0, Z0, G.clock, Math.sin(u * Math.PI * 0.5));
+    doll.setPose(0, 0, Z0, G.clock, 0.55 + 0.45 * Math.sin(u * Math.PI * 0.5));
     if (u >= 1) {
       const s = G.plan.segs[0];
       doll.setPose(0, 0, Z0, G.clock, 0.4);
@@ -281,7 +371,7 @@ function frame(now) {
       setState('play');
       depthDots(0, 0);
     }
-  } else if (G.state === 'play' || G.state === 'settle' || G.state === 'result') {
+  } else if (G.plan && (G.state === 'play' || G.state === 'settle' || G.state === 'result')) {
     G.acc += dt;
     const h = doll.h, ev = G.plan.events;
     while (G.acc >= h) {
@@ -298,13 +388,13 @@ function frame(now) {
   updateCamera(dt);
   sfx.setScene(G.plan ? G.plan.biomes[G.cur] : G.biome);
   sfx.ambient();
-  G.world.update(dt, G.cur, cam.pos.y, G.state === 'menu' || G.state === 'crouch' ? 1e3 : cam.pos.z * Math.tan((camera.fov * Math.PI) / 360) + 4);
+  G.world.update(dt, G.cur, cam.pos.y, !G.plan || G.state === 'crouch' ? 1e3 : cam.pos.z * Math.tan((camera.fov * Math.PI) / 360) + 4);
   fx.update(dt);
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
 }
 
 newMenu();
-document.fonts?.ready.then(() => {});
 requestAnimationFrame(frame);
-if (import.meta.env.DEV) { window.G = G; window.R = renderer; window.SFX = sfx; window.CAM = camera; console.log(`RTP ${(RTP * 100).toFixed(2)}%`); }
+boot();
+if (import.meta.env.DEV) { window.G = G; window.R = renderer; window.SFX = sfx; window.CAM = camera; window.P = platform; }

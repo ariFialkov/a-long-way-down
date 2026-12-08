@@ -11,18 +11,21 @@
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <title>A Long Way Down</title>
+    <!-- Rollerz platform SDK, then Ragency, from the same environment (see .env / README) -->
+    <script src="%VITE_ROLLERZ_URL%/sdk/sdk.global.js"></script>
+    <script src="%VITE_ROLLERZ_URL%/ragency/ragency.global.js"></script>
   </head>
   <body>
     <canvas id="c"></canvas>
     <div id="ui" class="s-menu">
       <div id="pops"></div>
       <header>
-        <div class="pill" id="bal"><small>BALANCE</small><b>$0.00</b></div>
-        <div class="pill demo">DEMO PLAY</div>
+        <div class="pill" id="bal"><small>BALANCE</small><b>&nbsp;</b></div>
+        <div class="pill demo" hidden>DEMO PLAY</div>
         <button class="round" id="mute" aria-label="Toggle sound"></button>
       </header>
       <h1 id="title">A LONG WAY<span>DOWN</span></h1>
-      <div id="win"><small>WIN</small><b>$0.00</b></div>
+      <div id="win"><small>WIN</small><b>&nbsp;</b></div>
       <div id="depth"></div>
       <div id="banner"></div>
       <div id="prompt"></div>
@@ -34,11 +37,12 @@
       </div>
       <footer id="bet">
         <button class="round" id="betDown" aria-label="Lower bet">&minus;</button>
-        <div class="pill"><small>BET</small><b>$1.00</b></div>
+        <div class="pill"><small>BET</small><b>&nbsp;</b></div>
         <button class="round" id="betUp" aria-label="Raise bet">+</button>
       </footer>
       <div id="toast"></div>
       <div id="fade"></div>
+      <div id="gate"><div><p></p><button type="button"></button></div></div>
     </div>
     <script type="module" src="/src/main.js"></script>
   </body>

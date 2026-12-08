@@ -127,10 +127,12 @@ function landing(xl, yl, vin, t) {
   return { segs, events, samples, xEnd: x3, tEnd: ts + dur };
 }
 
-function planSection(S, entry, K, isFinal, rng, pre) {
+function planSection(S, entry, K, isFinal, rng, pre, free = false) {
   const { index: s, biome, yTop, yFloor } = S;
   const objs = [...pre], samples = [], segs = [], events = [];
-  const stopMid = isFinal && rng.chance(0.6);
+  // `free`: a round that pays nothing, so nothing may be hit - he drops straight through and has to
+  // be caught early in the last section before the drift carries him out of the play area.
+  const stopMid = isFinal && (rng.chance(0.6) || (free && s > 0));
   const slots = K + (stopMid ? 1 : 0);
   const top = yTop - (s === 0 ? 7 : 5.5), bot = yFloor + 4.5;
   const spacing = (top - bot) / Math.max(slots, 1), ys = [];
@@ -189,7 +191,7 @@ function planSection(S, entry, K, isFinal, rng, pre) {
       const xN = cur.x + vout.vx * tau;
       if (Math.abs(xN) > xMax) continue;
       // leaving through the floor: don't carry so much sideways speed that the next section can't cope
-      if (last && !isFinal && Math.abs(xN + vout.vx * 1.1) > 5.4) continue;
+      if (last && !isFinal && !free && Math.abs(xN + vout.vx * 1.1) > 5.4) continue;
       const seg = { kind: 'air', t0: cur.t, t1: cur.t + tau, x0: cur.x, y0: cur.y, vx: vout.vx, vy: vout.vy };
       const ns = [];
       airSamples(seg, ns);
@@ -300,12 +302,13 @@ export function planRound({ units, sections: N, seed, startBiome }) {
     const fin = s === N - 1;
     ks.push(units === 0 ? 0 : fin ? rng.int(N === 1 ? 1 : 0, 4) : rng.int(2, 5));
   }
-  const budget = units - (N - 1);
+  const budget = Math.max(0, units - (N - 1));
   let total = ks.reduce((a, b) => a + b, 0);
   while (total > budget) { const i = rng.int(0, N - 1); if (ks[i] > 0) { ks[i]--; total--; } }
 
   const dir = rng.sign();
-  let state = { x: 0, y: CFG.START_Y, vx: dir * rng.range(2.7, 3.3), vy: 5.2, t: 0 };
+  const free = units === 0 && N > 1;
+  let state = { x: 0, y: CFG.START_Y, vx: dir * (free ? rng.range(2.3, 2.6) : rng.range(2.7, 3.3)), vy: 5.2, t: 0 };
   const outcrop = { kind: 'outcrop', shapes: [rect(-1.2, 1.2, -0.6, 0, { solid: true })] };
   const sections = [], segs = [], events = [];
   let id = 1;
@@ -315,7 +318,7 @@ export function planRound({ units, sections: N, seed, startBiome }) {
     let r = null;
     for (let K = ks[s]; K >= minK && !r; K--) {
       for (let a = 0; a < 60 && !r; a++) {
-        r = planSection(S, state, K, fin, new RNG(seed ^ Math.imul(s + 1, 97531) ^ Math.imul(a + 1, 7919) ^ (K << 20)), s === 0 ? [outcrop] : []);
+        r = planSection(S, state, K, fin, new RNG(seed ^ Math.imul(s + 1, 97531) ^ Math.imul(a + 1, 7919) ^ (K << 20)), s === 0 ? [outcrop] : [], free);
       }
     }
     if (!r) throw new Error('planner: no valid layout for section ' + s);
@@ -340,8 +343,8 @@ export function planRound({ units, sections: N, seed, startBiome }) {
 
   // Split the win across everything that scores.
   const scoring = events.filter((e) => e.type === 'hit' || e.type === 'pass' || e.type === 'clear');
-  if (scoring.length > units) throw new Error('planner: more scoring events than units');
-  if (scoring.length) {
+  if (units > 0 && scoring.length > units) throw new Error('planner: more scoring events than units');
+  if (scoring.length && units > 0) {
     const w = scoring.map((e) => {
       const depth = 1 + 0.35 * e.sec;
       if (e.type === 'clear') return 5 * (e.sec + 1) * rng.range(0.8, 1.2);

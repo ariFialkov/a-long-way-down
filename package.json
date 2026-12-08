@@ -14,6 +14,8 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "@rollerz/ragency": "^0.1.0",
+    "@rollerz/sdk": "^0.2.1",
     "vite": "^8.3.8",
     "vite-plugin-pwa": "^2.0.0"
   }
